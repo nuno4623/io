@@ -12,6 +12,9 @@
   카테고리 키워드를 기간(오늘/이번 주/이번 달) 필터 + 조회수순 정렬로 검색합니다.
 - 틱톡: TikTok Creative Center 공개 랭킹(인기 음악 / 인기 해시태그)을 사용합니다.
   지역/정책에 따라 막힐 수 있으며, 실패하면 화면에 사유가 표시됩니다.
+- 릴스: 인스타그램은 로그인 없이는 데이터를 주지 않으므로, 본인 계정의 sessionid
+  쿠키를 화면에서 한 번 등록하면 카테고리별 해시태그 인기 릴스를 보여줍니다.
+  세션은 이 폴더의 ig_session.txt 에만 저장됩니다(외부 전송 없음).
 - 결과는 1시간 동안 캐시됩니다(메모리 + trend_cache.json).
 """
 
@@ -21,6 +24,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -265,6 +269,136 @@ def fetch_tiktok(period):
     return items
 
 # ---------------------------------------------------------------------------
+# 인스타그램 릴스 (본인 sessionid 쿠키 필요 — ig_session.txt 에 로컬 저장)
+# ---------------------------------------------------------------------------
+
+IG_SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ig_session.txt")
+IG_APP_ID = "936619743392459200"  # instagram.com 웹이 쓰는 공개 앱 ID
+
+
+def load_ig_session():
+    try:
+        with open(IG_SESSION_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def save_ig_session(sessionid):
+    sessionid = (sessionid or "").strip()
+    if not sessionid:
+        try:
+            os.remove(IG_SESSION_FILE)
+        except FileNotFoundError:
+            pass
+        return
+    with open(IG_SESSION_FILE, "w", encoding="utf-8") as f:
+        f.write(sessionid)
+    try:
+        os.chmod(IG_SESSION_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _walk_ig_medias(obj):
+    """응답 어디에 있든 릴스 미디어 오브젝트(code + 재생 지표 보유)를 수집."""
+    if isinstance(obj, dict):
+        if obj.get("code") and ("play_count" in obj or "view_count" in obj
+                                or "like_count" in obj):
+            yield obj
+        for v in obj.values():
+            yield from _walk_ig_medias(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_ig_medias(v)
+
+
+def instagram_hashtag_reels(hashtag, sessionid):
+    url = ("https://www.instagram.com/api/v1/tags/web_info/?tag_name="
+           + urllib.parse.quote(hashtag))
+    headers = {
+        "Cookie": f"sessionid={sessionid}",
+        "X-IG-App-ID": IG_APP_ID,
+        "Referer": "https://www.instagram.com/",
+        "Accept": "*/*",
+    }
+    try:
+        data = http_json(url, headers=headers)
+    except json.JSONDecodeError:
+        raise RuntimeError("인스타그램이 로그인 페이지를 반환했습니다 — 세션이 만료됐거나 잘못된 값입니다. "
+                           "릴스 탭에서 sessionid를 다시 등록해 주세요.")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("인스타그램 인증 실패(HTTP %d) — sessionid를 다시 등록해 주세요." % e.code)
+        raise
+
+    items, seen = [], set()
+    for m in _walk_ig_medias(data):
+        code = m.get("code")
+        if code in seen:
+            continue
+        # 동영상(릴스)만: media_type 2 또는 product_type clips
+        if m.get("media_type") != 2 and m.get("product_type") != "clips":
+            continue
+        seen.add(code)
+        views = int(m.get("play_count") or m.get("view_count") or 0)
+        likes = int(m.get("like_count") or 0)
+        caption = ""
+        cap = m.get("caption")
+        if isinstance(cap, dict):
+            caption = (cap.get("text") or "").split("\n")[0]
+        user = (m.get("user") or {}).get("username", "")
+        thumb = ""
+        cands = (m.get("image_versions2") or {}).get("candidates") or []
+        if cands:
+            thumb = cands[0].get("url", "")
+        items.append({
+            "id": code,
+            "title": caption or f"@{user}의 릴스",
+            "channel": f"@{user}" if user else "",
+            "views": views or likes,
+            "viewsText": format_views(views) if views else (f"좋아요 {format_views(likes)[:-1]}" if likes else ""),
+            "published": "",
+            "duration": "",
+            "thumbnail": thumb,
+            "url": f"https://www.instagram.com/reel/{code}/",
+            "category": f"#{hashtag}",
+        })
+    return items
+
+
+def fetch_reels(category):
+    sessionid = load_ig_session()
+    if not sessionid:
+        raise RuntimeError("인스타그램 세션이 등록되지 않았습니다. 릴스 탭에서 sessionid를 등록해 주세요.")
+
+    def one(cat_id):
+        return instagram_hashtag_reels(CATEGORY_QUERY[cat_id], sessionid)
+
+    if category != "all":
+        items = one(category)
+    else:
+        cat_ids = [c[0] for c in CATEGORIES if c[2]]
+        items, errors = [], []
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(one, cid): cid for cid in cat_ids}
+            for f in as_completed(futs):
+                try:
+                    items.extend(f.result())
+                except Exception as e:
+                    errors.append(f"{futs[f]}: {e}")
+        if not items and errors:
+            raise RuntimeError(errors[0].split(": ", 1)[-1])
+
+    seen, out = set(), []
+    for it in sorted(items, key=lambda x: x["views"], reverse=True):
+        if it["id"] in seen:
+            continue
+        seen.add(it["id"])
+        out.append(it)
+    return out[:MAX_ITEMS]
+
+# ---------------------------------------------------------------------------
 # 캐시
 # ---------------------------------------------------------------------------
 
@@ -290,6 +424,8 @@ def _save_cache():
 
 
 def get_trends(tab, category, period, refresh=False):
+    if tab == "reels":
+        period = "-"  # 해시태그 인기 릴스에는 기간 필터가 없음
     key = f"{tab}|{category}|{period}"
     now = time.time()
     with _cache_lock:
@@ -299,6 +435,8 @@ def get_trends(tab, category, period, refresh=False):
 
     if tab == "tiktok":
         items = fetch_tiktok(period)
+    elif tab == "reels":
+        items = fetch_reels(category)
     else:
         items = fetch_youtube(category, period, shorts=(tab == "shorts"))
 
@@ -381,7 +519,18 @@ HTML = """<!DOCTYPE html>
   .notice { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
             padding: 26px; line-height: 1.8; color: var(--muted); font-size: 14px; }
   .notice b { color: var(--text); }
-  #cached { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+  .notice ol { margin: 10px 0 14px 20px; }
+  .notice input { width: 100%; max-width: 520px; background: var(--card);
+                  border: 1px solid var(--line); border-radius: 8px; color: var(--text);
+                  padding: 9px 12px; font-size: 13px; margin: 4px 0 10px; }
+  .notice .btn { background: var(--accent); color: #fff; border: none; border-radius: 8px;
+                 padding: 8px 18px; font-size: 13px; font-weight: 700; cursor: pointer; }
+  .notice .btn.ghost { background: var(--card); color: var(--muted);
+                       border: 1px solid var(--line); margin-left: 8px; }
+  #cached { color: var(--muted); font-size: 12px; margin-bottom: 12px;
+            display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  #cached button { background: none; border: none; color: var(--muted); font-size: 12px;
+                   cursor: pointer; text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -398,11 +547,20 @@ HTML = """<!DOCTYPE html>
   <div id="cached"></div>
   <div id="status"></div>
   <div class="grid" id="grid"></div>
-  <div id="reels" class="notice" style="display:none">
-    <b>인스타그램 릴스는 로그인 없이는 자동 수집이 불가능합니다.</b><br>
-    다만 쇼츠·틱톡·릴스는 트렌드가 대부분 겹치므로, <b>쇼츠 탭</b>과 <b>틱톡 탭</b>(인기 음악·해시태그)을
-    함께 보면 릴스 트렌드도 충분히 읽을 수 있습니다.<br>
-    직접 확인: <a href="https://www.instagram.com/explore/" target="_blank" style="color:#7ab7ff">instagram.com/explore</a>
+  <div id="ig-setup" class="notice" style="display:none">
+    <b>📸 인스타그램 연결하기</b><br>
+    인스타그램은 로그인 없이는 데이터를 주지 않아서, <b>내 계정의 세션 쿠키(sessionid)</b>를 한 번 등록하면
+    카테고리별 해시태그 인기 릴스를 볼 수 있습니다. 세션은 이 PC의 <b>ig_session.txt</b> 파일에만 저장되고
+    인스타그램 외에는 어디에도 전송되지 않습니다.
+    <ol>
+      <li>크롬에서 <a href="https://www.instagram.com" target="_blank" style="color:#7ab7ff">instagram.com</a>에 로그인</li>
+      <li><b>F12</b>(개발자 도구) → <b>Application</b> 탭 → 왼쪽 <b>Cookies</b> → <b>https://www.instagram.com</b></li>
+      <li><b>sessionid</b> 행의 <b>Value</b>를 복사해서 아래에 붙여넣기</li>
+    </ol>
+    <input id="ig-input" type="password" placeholder="sessionid 값 붙여넣기" autocomplete="off">
+    <br>
+    <button class="btn" id="ig-save">연결</button>
+    <span id="ig-msg" style="margin-left:10px"></span>
   </div>
 </main>
 <script>
@@ -421,10 +579,11 @@ function renderControls() {
   $("tabs").innerHTML = TABS.map(([id, label]) =>
     `<button class="tab ${state.tab === id ? "on" : ""}" data-tab="${id}">${label}</button>`).join("");
   let chips = "";
-  if (state.tab === "youtube" || state.tab === "shorts") {
+  if (state.tab !== "tiktok") {
     chips = CATEGORIES.map(([id, label]) =>
       `<span class="chip ${state.category === id ? "on" : ""}" data-cat="${id}">${label}</span>`).join("");
   }
+  // 릴스(해시태그 인기)는 기간 필터가 적용되지 않음
   const periods = state.tab === "reels" ? "" : PERIODS.map(([id, label]) =>
     `<button class="period ${state.period === id ? "on" : ""}" data-period="${id}">${label}</button>`).join("");
   $("filters").innerHTML = chips + `<span class="spacer"></span>` + periods;
@@ -441,10 +600,15 @@ $("refresh").onclick = () => load(true);
 async function load(refresh = false) {
   renderControls();
   $("grid").innerHTML = "";
-  $("cached").textContent = "";
+  $("cached").innerHTML = "";
   $("status").className = "";
-  if (state.tab === "reels") { $("status").textContent = ""; $("reels").style.display = "block"; return; }
-  $("reels").style.display = "none";
+  $("ig-setup").style.display = "none";
+
+  if (state.tab === "reels") {
+    const st = await fetch("/api/ig/status").then((r) => r.json()).catch(() => ({connected: false}));
+    if (!st.connected) { $("status").textContent = ""; $("ig-setup").style.display = "block"; return; }
+  }
+
   $("status").textContent = refresh ? "새로 불러오는 중…" : "불러오는 중… (전체 카테고리는 조금 걸릴 수 있어요)";
   const q = new URLSearchParams({ tab: state.tab, category: state.category,
                                   period: state.period, refresh: refresh ? "1" : "0" });
@@ -453,14 +617,39 @@ async function load(refresh = false) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || res.statusText);
     $("status").textContent = data.items.length ? "" : "결과가 없습니다.";
-    $("cached").textContent = "업데이트: " + new Date(data.cachedAt * 1000).toLocaleTimeString("ko-KR")
+    let info = "업데이트: " + new Date(data.cachedAt * 1000).toLocaleTimeString("ko-KR")
       + (data.fromCache ? " (1시간 캐시)" : "") + " · " + data.items.length + "개";
+    if (state.tab === "reels") info += " · 해시태그 인기 릴스 기준";
+    $("cached").innerHTML = `<span>${info}</span>` +
+      (state.tab === "reels" ? `<button id="ig-disconnect">인스타 연결 해제</button>` : "");
     $("grid").innerHTML = data.items.map((it, i) => card(it, i + 1)).join("");
   } catch (err) {
     $("status").className = "error";
     $("status").textContent = "불러오기 실패\\n" + err.message;
+    if (state.tab === "reels") $("ig-setup").style.display = "block";
   }
 }
+
+$("ig-save").onclick = async () => {
+  const sessionid = $("ig-input").value.trim();
+  if (!sessionid) { $("ig-msg").textContent = "sessionid를 붙여넣어 주세요."; return; }
+  $("ig-msg").textContent = "저장 중…";
+  await fetch("/api/ig/session", { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionid }) });
+  $("ig-input").value = "";
+  $("ig-msg").textContent = "";
+  load(true);
+};
+
+document.addEventListener("click", async (e) => {
+  if (e.target.id === "ig-disconnect") {
+    await fetch("/api/ig/session", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionid: "" }) });
+    load();
+  }
+});
 
 function esc(s) { return (s || "").replace(/[&<>"]/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
@@ -513,7 +702,8 @@ class Handler(BaseHTTPRequestHandler):
             category = q.get("category", ["all"])[0]
             period = q.get("period", ["week"])[0]
             refresh = q.get("refresh", ["0"])[0] == "1"
-            if tab not in ("youtube", "shorts", "tiktok") or period not in ("today", "week", "month") \
+            if tab not in ("youtube", "shorts", "tiktok", "reels") \
+                    or period not in ("today", "week", "month") \
                     or category not in CATEGORY_QUERY:
                 self._send(400, "application/json; charset=utf-8",
                            json.dumps({"error": "잘못된 요청"}).encode("utf-8"))
@@ -524,6 +714,29 @@ class Handler(BaseHTTPRequestHandler):
                            json.dumps(result, ensure_ascii=False).encode("utf-8"))
             except Exception as e:
                 self._send(502, "application/json; charset=utf-8",
+                           json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"))
+        elif parsed.path == "/api/ig/status":
+            body = json.dumps({"connected": bool(load_ig_session())}).encode("utf-8")
+            self._send(200, "application/json; charset=utf-8", body)
+        else:
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/ig/session":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                save_ig_session(data.get("sessionid", ""))
+                # 세션이 바뀌었으니 릴스 캐시 무효화
+                with _cache_lock:
+                    for k in [k for k in _cache if k.startswith("reels|")]:
+                        del _cache[k]
+                    _save_cache()
+                body = json.dumps({"connected": bool(load_ig_session())}).encode("utf-8")
+                self._send(200, "application/json; charset=utf-8", body)
+            except Exception as e:
+                self._send(400, "application/json; charset=utf-8",
                            json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"))
         else:
             self._send(404, "text/plain; charset=utf-8", b"not found")
